@@ -6,7 +6,12 @@ from typing import Annotated, Any
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-from signalpay_api.contracts import PaymentStatus, build_payment_event, verify_session
+from signalpay_api.contracts import (
+    PaymentEventType,
+    PaymentStatus,
+    build_payment_event,
+    verify_session,
+)
 
 
 class Payment(BaseModel):
@@ -90,6 +95,42 @@ def get_payment(
     return payments[payment_id]
 
 
+def _apply_payment_mutation(
+    *,
+    operation: str,
+    payment_id: str,
+    authorization: str | None,
+    idempotency_key: str | None,
+    required_scope: str,
+    new_status: PaymentStatus,
+    event_type: PaymentEventType,
+) -> dict[str, Any]:
+    require_principal(authorization, required_scope=required_scope)
+    if not idempotency_key:
+        raise HTTPException(status_code=400, detail="Idempotency-Key header is required")
+    if payment_id not in payments:
+        raise HTTPException(status_code=404, detail="payment not found")
+
+    result_key = (operation, payment_id, idempotency_key)
+    if result_key in idempotency_results:
+        return idempotency_results[result_key]
+
+    payment = payments[payment_id]
+    payment["status"] = new_status
+
+    event = build_payment_event(
+        event_type=event_type,
+        payment_id=payment["paymentId"],
+        customer_id=payment["customerId"],
+        amount=payment["amount"],
+        currency=payment["currency"],
+        status=new_status,
+    )
+    payment_events.append(dict(event))
+    idempotency_results[result_key] = deepcopy(payment)
+    return payment
+
+
 @app.post("/payments/{payment_id}/capture", response_model=Payment, response_model_by_alias=True)
 def capture_payment(
     payment_id: str,
@@ -99,27 +140,32 @@ def capture_payment(
         Header(alias="Idempotency-Key"),
     ] = None,
 ) -> dict[str, Any]:
-    require_principal(authorization, required_scope="payments:capture")
-    if not idempotency_key:
-        raise HTTPException(status_code=400, detail="Idempotency-Key header is required")
-    if payment_id not in payments:
-        raise HTTPException(status_code=404, detail="payment not found")
-
-    result_key = ("capture", payment_id, idempotency_key)
-    if result_key in idempotency_results:
-        return idempotency_results[result_key]
-
-    payment = payments[payment_id]
-    payment["status"] = "captured"
-
-    event = build_payment_event(
+    return _apply_payment_mutation(
+        operation="capture",
+        payment_id=payment_id,
+        authorization=authorization,
+        idempotency_key=idempotency_key,
+        required_scope="payments:capture",
+        new_status="captured",
         event_type="payment.captured",
-        payment_id=payment["paymentId"],
-        customer_id=payment["customerId"],
-        amount=payment["amount"],
-        currency=payment["currency"],
-        status="captured",
     )
-    payment_events.append(dict(event))
-    idempotency_results[result_key] = deepcopy(payment)
-    return payment
+
+
+@app.post("/payments/{payment_id}/refund", response_model=Payment, response_model_by_alias=True)
+def refund_payment(
+    payment_id: str,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    idempotency_key: Annotated[
+        str | None,
+        Header(alias="Idempotency-Key"),
+    ] = None,
+) -> dict[str, Any]:
+    return _apply_payment_mutation(
+        operation="refund",
+        payment_id=payment_id,
+        authorization=authorization,
+        idempotency_key=idempotency_key,
+        required_scope="payments:refund",
+        new_status="refunded",
+        event_type="payment.refunded",
+    )
