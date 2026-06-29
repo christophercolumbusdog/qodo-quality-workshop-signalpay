@@ -9,3 +9,8 @@ dist/
 .env
 .qodo/
 .vscode/
+.idea/
+
+# Generated agent-skill install targets; canonical source is skills/
+.agents/skills/*/
+.claude/skills/
